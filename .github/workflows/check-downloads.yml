@@ -1,13 +1,15 @@
-name: Keep download links on the published versions
+name: Keep download buttons on the published versions
 
 # Every 10 minutes, on every push to main and on demand:
-#  - read each project's official update.json through the GitHub API
+#  - read apps.json (which apps to show, and their Google Play link if any)
+#  - read each app's official update.json through the GitHub API
 #    (raw.githubusercontent.com can keep serving a stale copy after a publish)
-#  - if the page shows an older version or link, rewrite those two values in
-#    index.html, verify the published APK (status, bytes, sha256) and commit
-#  - if the published APK is not served as published, change nothing and fail
-# The page stays static HTML; only the download link and the version label in
-# each app card are ever touched.
+#  - rewrite that app's button: the APK link and version label, or the Google
+#    Play link once apps.json carries one
+#  - verify the published APK (status, bytes, sha256) before pointing at it
+#  - change nothing and fail the run when the published APK is not served as
+#    published
+# The page stays static HTML; only the buttons are ever rewritten.
 
 on:
   push:
@@ -20,7 +22,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: keep-download-links-current
+  group: keep-download-buttons-current
   cancel-in-progress: false
 
 jobs:
@@ -28,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Align the page with the published update.json
+      - name: Align the buttons with apps.json and the published update.json
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -36,12 +38,11 @@ jobs:
           import hashlib, json, os, re, sys, time, urllib.request
 
           API = "https://api.github.com/repos/jannahworksapp/Jannah_updates/contents"
-          APPS = [("Jannah Calc", "calc"), ("Jannah Survey", "survey")]
           UA = {"User-Agent": "jannah-site-sync"}
           TOKEN = os.environ.get("GITHUB_TOKEN", "")
 
-          def fetch(url, headers=None, method="GET"):
-              req = urllib.request.Request(url, headers=dict(UA, **(headers or {})), method=method)
+          def fetch(url, headers=None):
+              req = urllib.request.Request(url, headers=dict(UA, **(headers or {})))
               with urllib.request.urlopen(req, timeout=120) as r:
                   return r.status, r.read()
 
@@ -59,7 +60,7 @@ jobs:
                       time.sleep(3 * (attempt + 1))
               raise last
 
-          def apk_is_published(url, meta):
+          def apk_problem(url, meta):
               """Full check: served, right size, right sha256."""
               status, body = fetch(url)
               if status != 200:
@@ -77,55 +78,53 @@ jobs:
               status, _ = fetch(url, {"Range": "bytes=0-0"})
               return None if status in (200, 206) else f"HTTP {status}"
 
+          apps = json.load(open("apps.json", encoding="utf-8"))
           html = open("index.html", encoding="utf-8").read()
-          original = html
           problems = []
           changes = []
           notes = []
 
-          for name, folder in APPS:
+          for app_id, entry in apps.items():
+              folder = entry["folder"]
+              name = entry.get("name", app_id)
+              play = (entry.get("play") or "").strip()
               try:
                   meta = published(folder)
               except Exception as exc:
                   problems.append(f"{name}: update.json unreadable ({exc})")
                   continue
-              want_url = meta["apkUrl"]
-              want_ver = meta["versionName"]
-              cards = re.split(r'(<div class="card">)', html)
-              card = None
-              for i, part in enumerate(cards):
-                  if part == '<div class="card">' and i + 1 < len(cards) and f"<h3>{name}</h3>" in cards[i + 1]:
-                      card = cards[i + 1]
-                      break
-              if card is None:
-                  problems.append(f"{name}: no card found in index.html")
+              if play:
+                  want = (f'<a class="btn play" data-app="{app_id}" href="{play}" '
+                          f'rel="noopener">Get it on Google Play</a>')
+              else:
+                  want = (f'<a class="btn" data-app="{app_id}" href="{meta["apkUrl"]}" '
+                          f'rel="noopener">Download APK (v{meta["versionName"]})</a>')
+              pattern = re.compile(rf'<a class="btn[^"]*" data-app="{app_id}"[^>]*>[^<]*</a>')
+              found = pattern.search(html)
+              if not found:
+                  problems.append(f"{name}: no button for data-app=\"{app_id}\" in index.html")
                   continue
-              m_url = re.search(r'href="([^"]+\.apk)"', card)
-              m_ver = re.search(r'Download APK \(v([^)]+)\)', card)
-              if not m_url or not m_ver:
-                  problems.append(f"{name}: card has no APK link or no version label")
+              if found.group(0) == want:
+                  if not play:
+                      err = apk_answers(meta["apkUrl"])
+                      if err:
+                          problems.append(f"{name}: link not served ({err})")
+                          continue
+                  notes.append(f"{name}: v{meta['versionName']} is current" if not play
+                               else f"{name}: Google Play link is current")
                   continue
-              have_url, have_ver = m_url.group(1), m_ver.group(1)
-
-              if have_url == want_url and have_ver == want_ver:
-                  err = apk_answers(have_url)
+              if not play:
+                  err = apk_problem(meta["apkUrl"], meta)
                   if err:
-                      problems.append(f"{name}: link not served ({err})")
-                  else:
-                      notes.append(f"{name}: v{have_ver} is current")
-                  continue
+                      problems.append(f"{name}: published v{meta['versionName']} not usable, button left alone ({err})")
+                      continue
+              html = html[:found.start()] + want + html[found.end():]
+              changes.append(f"{name}: {'Google Play' if play else 'v' + meta['versionName']}")
 
-              err = apk_is_published(want_url, meta)
-              if err:
-                  problems.append(f"{name}: published v{want_ver} not usable, page left alone ({err})")
-                  continue
-              new_card = re.sub(r'href="[^"]+\.apk"', f'href="{want_url}"', card, count=1)
-              new_card = re.sub(r'Download APK \(v[^)]+\)', f'Download APK (v{want_ver})', new_card, count=1)
-              html = html.replace(card, new_card, 1)
-              changes.append(f"{name}: v{have_ver} -> v{want_ver}")
-
-          for line in notes + changes:
+          for line in notes:
               print(line)
+          for line in changes:
+              print("updated " + line)
           if changes and not problems:
               open("index.html", "w", encoding="utf-8").write(html)
               print("index.html rewritten")
@@ -137,7 +136,7 @@ jobs:
                   print(" - " + p)
               sys.exit(1)
           if not changes:
-              print("\npage already matches the published update.json for both apps")
+              print("\npage already matches apps.json and the published update.json")
           PY
       - name: Commit the page if it changed
         run: |
