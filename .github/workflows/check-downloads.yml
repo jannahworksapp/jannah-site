@@ -4,7 +4,9 @@ name: Check download links
 # published in each project's official update.json, when the APK it points to
 # is not served, or when that APK's sha256 differs from the published one.
 # update.json is read through the GitHub API because raw.githubusercontent.com
-# can keep serving a stale copy for a few minutes after a publish.
+# can keep serving a stale copy for a few minutes after a publish. The read is
+# authenticated with the workflow token so it is not limited to the anonymous
+# rate limit shared by the runner's IP.
 
 on:
   push:
@@ -26,13 +28,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Compare download buttons with the published update.json
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, re, sys, urllib.request
+          import hashlib, json, os, re, sys, time, urllib.request
 
           API = "https://api.github.com/repos/jannahworksapp/Jannah_updates/contents"
           APPS = [("Jannah Calc", "calc"), ("Jannah Survey", "survey")]
           UA = {"User-Agent": "jannah-site-check"}
+          TOKEN = os.environ.get("GITHUB_TOKEN", "")
 
           def fetch(url):
               req = urllib.request.Request(url, headers=UA)
@@ -40,10 +45,19 @@ jobs:
                   return r.status, r.read()
 
           def published(folder):
-              req = urllib.request.Request(f"{API}/{folder}/update.json",
-                                           headers=dict(UA, **{"Accept": "application/vnd.github.raw+json"}))
-              with urllib.request.urlopen(req, timeout=60) as r:
-                  return json.loads(r.read())
+              headers = dict(UA, **{"Accept": "application/vnd.github.raw+json"})
+              if TOKEN:
+                  headers["Authorization"] = f"Bearer {TOKEN}"
+              last = None
+              for attempt in range(3):
+                  try:
+                      req = urllib.request.Request(f"{API}/{folder}/update.json", headers=headers)
+                      with urllib.request.urlopen(req, timeout=60) as r:
+                          return json.loads(r.read())
+                  except Exception as exc:
+                      last = exc
+                      time.sleep(3 * (attempt + 1))
+              raise last
 
           html = open("index.html", encoding="utf-8").read()
           cards = re.split(r'<div class="card">', html)[1:]
