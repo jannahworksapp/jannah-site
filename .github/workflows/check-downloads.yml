@@ -1,8 +1,10 @@
 name: Check download links
 
 # Fails the run when a download button on the page stops matching the version
-# published in each project's official update.json, or when the APK it points
-# to is not served. Reads only the published update.json files.
+# published in each project's official update.json, when the APK it points to
+# is not served, or when that APK's sha256 differs from the published one.
+# update.json is read through the GitHub API because raw.githubusercontent.com
+# can keep serving a stale copy for a few minutes after a publish.
 
 on:
   push:
@@ -26,15 +28,22 @@ jobs:
       - name: Compare download buttons with the published update.json
         run: |
           python3 - <<'PY'
-          import json, re, sys, urllib.request
+          import hashlib, json, re, sys, urllib.request
 
-          BASE = "https://raw.githubusercontent.com/jannahworksapp/Jannah_updates/main"
+          API = "https://api.github.com/repos/jannahworksapp/Jannah_updates/contents"
           APPS = [("Jannah Calc", "calc"), ("Jannah Survey", "survey")]
+          UA = {"User-Agent": "jannah-site-check"}
 
           def fetch(url):
-              req = urllib.request.Request(url, headers={"User-Agent": "jannah-site-check"})
-              with urllib.request.urlopen(req, timeout=60) as r:
+              req = urllib.request.Request(url, headers=UA)
+              with urllib.request.urlopen(req, timeout=120) as r:
                   return r.status, r.read()
+
+          def published(folder):
+              req = urllib.request.Request(f"{API}/{folder}/update.json",
+                                           headers=dict(UA, **{"Accept": "application/vnd.github.raw+json"}))
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  return json.loads(r.read())
 
           html = open("index.html", encoding="utf-8").read()
           cards = re.split(r'<div class="card">', html)[1:]
@@ -43,8 +52,7 @@ jobs:
 
           for name, folder in APPS:
               try:
-                  status, body = fetch(f"{BASE}/{folder}/update.json")
-                  meta = json.loads(body)
+                  meta = published(folder)
               except Exception as exc:
                   problems.append(f"{name}: update.json unreadable ({exc})")
                   continue
@@ -73,6 +81,10 @@ jobs:
                   problems.append(f"{name}: link returned HTTP {apk_status}")
               if "apkBytes" in meta and len(apk_body) != meta["apkBytes"]:
                   problems.append(f"{name}: link served {len(apk_body)} bytes, update.json says {meta['apkBytes']}")
+              if "sha256" in meta:
+                  have_sha = hashlib.sha256(apk_body).hexdigest()
+                  if have_sha != meta["sha256"]:
+                      problems.append(f"{name}: link serves sha256 {have_sha}, update.json says {meta['sha256']}")
               rows.append((name, have_ver, apk_status, len(apk_body), have_url.rsplit("/", 1)[-1]))
 
           for name, ver, apk_status, size, fname in rows:
