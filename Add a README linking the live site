@@ -1,0 +1,11 @@
+# jannahworks.com
+
+Source of the Jannah Works website: https://jannahworks.com/
+
+The page is plain static HTML. It lists the Jannah Works Android apps with their icons, versions and direct APK download buttons.
+
+- Live site: https://jannahworks.com/
+- App catalog and update channel: https://jannahworksapp.github.io/Jannah_updates/en/
+- App list used by the page: `apps.json`
+
+`.github/workflows/check-downloads.yml` keeps every download button on the version published in the update channel, and checks that the published APK is actually served before changing anything.
